@@ -7,3 +7,4 @@ ort/
 *.mov
 *.MOV
 cubevision-labels/
+models/

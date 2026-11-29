@@ -191,6 +191,11 @@ fn provider(device: Device) -> Option<ExecutionProviderDispatch> {
             let openvino = if device == Device::OpenVinoNpu { openvino.with_dynamic_shapes(false) } else { openvino };
             Some(openvino.build().error_on_failure())
         }
+        Device::MiGraphX => {
+            // CUBE_MIGRAPHX_FP16=1 lets MIGraphX run the fp32 model in fp16 itself
+            let fp16 = std::env::var("CUBE_MIGRAPHX_FP16").is_ok_and(|v| v == "1");
+            Some(ep::MIGraphX::default().with_fp16(fp16).build().error_on_failure())
+        }
     }
 }
 

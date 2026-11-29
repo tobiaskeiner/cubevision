@@ -67,7 +67,7 @@ struct Shared {
     screenshot: Option<PathBuf>,
     #[arg(long, default_value_t = 6.0, hide = true)]
     after: f64,
-    /// Where the models run: cpu, cuda, directml, openvino-cpu, openvino-gpu, openvino-npu (default: the first that works)
+    /// Where the models run: cpu, cuda, directml, openvino-cpu, openvino-gpu, openvino-npu, migraphx (default: the first that works)
     #[arg(long)]
     device: Option<Device>,
     /// The folder of the models (default: `models` next to the program)
@@ -227,6 +227,7 @@ fn point_at_runtime(device: Option<Device>) {
         Some(Device::Cuda) => Engine::Cuda,
         Some(Device::Cpu) => Engine::Cpu,
         Some(Device::OpenVinoGpu | Device::OpenVinoCpu | Device::OpenVinoNpu) => Engine::IntelGpu,
+        Some(Device::MiGraphX) => Engine::Auto,
     };
     if let Some(beside) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.to_path_buf())) {
         settings::point_at(engine, &beside);

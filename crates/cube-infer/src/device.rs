@@ -13,20 +13,23 @@ pub enum Device {
     OpenVinoCpu,
     OpenVinoGpu,
     OpenVinoNpu,
+    /// AMD's MIGraphX on a ROCm GPU (Linux)
+    MiGraphX,
 }
 
-const DEVICES: [(Device, &str); 6] = [
+const DEVICES: [(Device, &str); 7] = [
     (Device::Cpu, "cpu"),
     (Device::Cuda, "cuda"),
     (Device::DirectMl, "directml"),
     (Device::OpenVinoCpu, "openvino-cpu"),
     (Device::OpenVinoGpu, "openvino-gpu"),
     (Device::OpenVinoNpu, "openvino-npu"),
+    (Device::MiGraphX, "migraphx"),
 ];
 
 /// The devices tried, in this order, when none is asked for: the first that runs the models is kept. The
 /// ONNX Runtime library loaded offers one GPU engine at most, so this finds it; the processor comes last.
-pub const AUTO: [Device; 4] = [Device::Cuda, Device::DirectMl, Device::OpenVinoGpu, Device::Cpu];
+pub const AUTO: [Device; 5] = [Device::Cuda, Device::DirectMl, Device::MiGraphX, Device::OpenVinoGpu, Device::Cpu];
 
 impl Device {
     pub fn name(self) -> &'static str {

@@ -8,7 +8,8 @@
 //! - `POST /start`: the solve started now; the frames from a moment before on are read
 //! - `POST /stop`: the solve stopped now; answers, once read and decoded, with the result
 //! - `POST /cancel`: the solve under way is dropped
-//! - `GET /status`, `GET /frame.jpg` (the camera's latest frame, to frame the cube)
+//! - `GET /status`, `GET /frame.jpg` (the camera's latest frame, to frame the cube), `GET /stream.mjpg` (the
+//!   camera live, as an MJPEG stream an `<img>` shows, at half size)
 
 use std::collections::VecDeque;
 use std::io::Read as _;
@@ -479,6 +480,60 @@ fn jpeg(image: &Image) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The image at half its size (every other pixel of every other row): enough to frame the cube
+fn half(image: &Image) -> Image {
+    let (width, height) = (image.width / 2, image.height / 2);
+    let mut data = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        let row = &image.data[(y * 2 * image.width) * 4..][..image.width * 4];
+        for x in 0..width {
+            data.extend_from_slice(&row[x * 8..x * 8 + 4]);
+        }
+    }
+    Image { data, width, height, t: image.t }
+}
+
+/// The camera's frames as a multipart MJPEG body, about ten a second; it ends once the camera has given no frame
+/// for a while (the page then asks again)
+struct Mjpeg {
+    latest: Latest,
+    part: Vec<u8>,
+    at: usize,
+    sent: Instant,
+    /// When a frame was last sent, or the stream began
+    shown: Instant,
+}
+
+const MJPEG_EVERY: Duration = Duration::from_millis(100);
+const BOUNDARY: &str = "cubevisionframe";
+
+impl std::io::Read for Mjpeg {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.at == self.part.len() {
+            let wait = MJPEG_EVERY.saturating_sub(self.sent.elapsed());
+            std::thread::sleep(wait);
+            self.sent = Instant::now();
+            let image = self.latest.lock().unwrap().clone();
+            let Some(image) = image else {
+                if self.shown.elapsed() > Duration::from_secs(5) {
+                    return Ok(0);
+                }
+                continue;
+            };
+            self.shown = Instant::now();
+            let Ok(bytes) = jpeg(&half(&image)) else { continue };
+            self.part = format!("--{BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", bytes.len()).into_bytes();
+            self.part.extend_from_slice(&bytes);
+            self.part.extend_from_slice(b"\r\n");
+            self.at = 0;
+        }
+        let n = out.len().min(self.part.len() - self.at);
+        out[..n].copy_from_slice(&self.part[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
 fn handle(mut request: tiny_http::Request, origins: &[String], to: &Sender<Msg>, latest: &Latest) {
     // The moment of a start or stop is when it came, before anything else is done
     let at = Instant::now();
@@ -510,6 +565,17 @@ fn handle(mut request: tiny_http::Request, origins: &[String], to: &Sender<Msg>,
                 Some(Ok(bytes)) => respond(request, origin, 200, bytes, "image/jpeg"),
                 _ => respond(request, origin, 404, b"{\"error\":\"the camera is not open\"}".to_vec(), "application/json"),
             }
+        }
+        (tiny_http::Method::Get, "/stream.mjpg") => {
+            let mut headers = vec![
+                header("Content-Type", &format!("multipart/x-mixed-replace; boundary={BOUNDARY}")),
+                header("Cache-Control", "no-store"),
+            ];
+            if let Some(origin) = origin {
+                headers.push(header("Access-Control-Allow-Origin", &origin));
+            }
+            let body = Mjpeg { latest: latest.clone(), part: Vec::new(), at: 0, sent: Instant::now() - MJPEG_EVERY, shown: Instant::now() };
+            let _ = request.respond(tiny_http::Response::new(tiny_http::StatusCode(200), headers, body, None, None));
         }
         (tiny_http::Method::Post, "/arm") => {
             let mut body = String::new();

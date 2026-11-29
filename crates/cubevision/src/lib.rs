@@ -13,6 +13,7 @@ pub mod needs;
 pub mod read;
 pub mod replay;
 pub mod replay_window;
+pub mod serve;
 pub mod settings;
 pub mod solve;
 pub mod theme;

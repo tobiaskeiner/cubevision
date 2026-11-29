@@ -58,6 +58,39 @@ enum Command {
     Bench(BenchArgs),
     /// Scores a video's reconstruction against the truth of a synthetic solve
     Eval(EvalArgs),
+    /// A localhost API for a timer: the camera read during each solve, its moves and CFOP splits answered
+    Serve(ServeArgs),
+}
+
+#[derive(clap::Args)]
+struct ServeArgs {
+    /// The port, on 127.0.0.1
+    #[arg(long, default_value_t = 4731)]
+    port: u16,
+    /// A page that may drive it (its origin, as http://localhost:4730); several may be named, "*" for any
+    #[arg(long = "allow-origin", default_values_t = ["http://localhost:4730".to_string(), "http://localhost:5173".to_string()])]
+    origins: Vec<String>,
+    /// Which camera: /dev/video<N>
+    #[arg(long, default_value_t = 0)]
+    camera: u32,
+    /// The size and rate asked of the camera
+    #[arg(long, default_value_t = 1920)]
+    width: u32,
+    #[arg(long, default_value_t = 1080)]
+    height: u32,
+    #[arg(long, default_value_t = 30)]
+    fps: u32,
+    /// The part of the frame read, W:H:X:Y (default: all of it, scaled to 1280 wide)
+    #[arg(long)]
+    crop: Option<String>,
+    /// Camera controls set with v4l2-ctl before it opens, as name=value,name=value
+    #[arg(long)]
+    controls: Option<String>,
+    /// A video played at its own pace in place of the camera, to try it without one
+    #[arg(long, value_name = "VIDEO")]
+    source: Option<PathBuf>,
+    #[command(flatten)]
+    shared: Shared,
 }
 
 #[derive(clap::Args, Default)]
@@ -409,6 +442,20 @@ fn run() -> Result<bool> {
         Some(Command::Eval(args)) => {
             let truth = args.truth.clone().unwrap_or_else(|| args.video.with_extension("truth.json"));
             cubevision::tools::eval(&args.video, &truth, &args.ffmpeg, load(&args.shared)?)
+        }
+        Some(Command::Serve(args)) => {
+            let camera = cubevision::serve::CameraConfig {
+                index: args.camera,
+                width: args.width,
+                height: args.height,
+                fps: args.fps,
+                crop: args.crop.as_deref().map(cubevision::serve::parse_crop).transpose()?,
+                controls: args.controls.clone(),
+                source: args.source.clone(),
+            };
+            let options = cubevision::serve::ServeOptions { port: args.port, origins: args.origins.clone(), camera };
+            cubevision::serve::serve(load(&args.shared)?, options)?;
+            Ok(true)
         }
         Some(Command::Check(args)) => {
             point_at_runtime(args.shared.device);

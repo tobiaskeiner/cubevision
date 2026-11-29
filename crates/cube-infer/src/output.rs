@@ -101,3 +101,16 @@ pub fn confidence(stickers: &[Option<[f32; 6]>; 9]) -> f64 {
     }
     if n > 0 { sum / n as f64 } else { 0.0 }
 }
+
+/// A reader lent: a caller keeps its models across solves
+impl<T: Reader + ?Sized> Reader for &mut T {
+    fn size(&self) -> usize {
+        (**self).size()
+    }
+    fn ordered(&self) -> bool {
+        (**self).ordered()
+    }
+    fn read(&mut self, crops: &[&[u8]]) -> anyhow::Result<Vec<ReaderOutput>> {
+        (**self).read(crops)
+    }
+}

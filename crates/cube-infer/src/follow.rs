@@ -209,3 +209,13 @@ impl<D: Detector> CubeFollower<D> {
         self.reading = cube;
     }
 }
+
+/// A detector lent: a caller keeps its models across solves
+impl<T: Detector + ?Sized> Detector for &mut T {
+    fn crop_margin(&self) -> f64 {
+        (**self).crop_margin()
+    }
+    fn look(&mut self, looks: &[Look]) -> Result<Vec<Option<Detection>>> {
+        (**self).look(looks)
+    }
+}

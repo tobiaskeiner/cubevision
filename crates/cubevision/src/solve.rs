@@ -80,7 +80,9 @@ pub fn solve(
         return Ok(None);
     }
     let mut models = Models::load(models, device)?;
-    let batches = request.detect_every.is_none();
+    // MIGraphX caches one compiled model per file, whatever its batch size: a batch session would load the
+    // single-image program. Frame by frame is fast enough on a GPU anyway.
+    let batches = request.detect_every.is_none() && models.device != Device::MiGraphX;
     if batches {
         models.warm(BATCH)?;
     }

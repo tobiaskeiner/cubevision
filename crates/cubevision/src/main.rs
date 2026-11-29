@@ -439,7 +439,25 @@ fn run() -> Result<bool> {
     }
 }
 
+/// MIGraphX compiles the models for minutes and saves them to this folder; ONNX Runtime 1.29 writes them to "/"
+/// when none is named. Set before any thread starts, as the environment must be.
+fn default_migraphx_cache() {
+    if std::env::var_os("ORT_MIGRAPHX_MODEL_CACHE_PATH").is_some() {
+        return;
+    }
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("cubevision-migraphx");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        // SAFETY: called first thing in main, while the program has a single thread
+        unsafe { std::env::set_var("ORT_MIGRAPHX_MODEL_CACHE_PATH", &dir) };
+    }
+}
+
 fn main() -> ExitCode {
+    default_migraphx_cache();
     match run() {
         Ok(true) => ExitCode::SUCCESS,
         // Read, but not to a solved cube (2 is the command line's own, for a usage error)

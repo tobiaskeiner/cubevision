@@ -34,6 +34,8 @@ const POSTROLL: Duration = Duration::from_millis(400);
 const LONGEST: Duration = Duration::from_secs(300);
 /// The camera closes after this long without a word from the timer
 const IDLE: Duration = Duration::from_secs(600);
+/// An open camera that gives no frame for this long is reopened
+const STALLED: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug)]
 pub struct CameraConfig {
@@ -110,7 +112,7 @@ impl CameraConfig {
 
 enum Msg {
     Frame(Instant, Image),
-    CameraEnded(String),
+    CameraEnded(u64, String),
     Arm(String, Sender<Result<Value>>),
     Start(Instant, Sender<Result<Value>>),
     Stop(Instant, Sender<Result<Value>>),
@@ -123,6 +125,8 @@ type Latest = Arc<Mutex<Option<Image>>>;
 
 struct Camera {
     child: Child,
+    /// Which opening this is: an ending told by an earlier one is not this one's
+    generation: u64,
 }
 
 impl Drop for Camera {
@@ -132,7 +136,7 @@ impl Drop for Camera {
     }
 }
 
-fn open_camera(config: &CameraConfig, to: Sender<Msg>, latest: Latest) -> Result<Camera> {
+fn open_camera(config: &CameraConfig, generation: u64, to: Sender<Msg>, latest: Latest) -> Result<Camera> {
     let device = format!("/dev/video{}", config.index);
     if let Some(controls) = config.controls.as_ref().filter(|_| config.source.is_none()) {
         let done = Command::new("v4l2-ctl").args(["-d", &device, &format!("--set-ctrl={controls}")]).status();
@@ -150,17 +154,30 @@ fn open_camera(config: &CameraConfig, to: Sender<Msg>, latest: Latest) -> Result
         .spawn()
         .context("cannot run ffmpeg, which reads the camera: is it installed?")?;
     let mut stdout = child.stdout.take().expect("piped");
-    let mut stderr = child.stderr.take().expect("piped");
+    let stderr = child.stderr.take().expect("piped");
     let (width, height) = config.output();
     let (width, height) = (width as usize, height as usize);
+    // ffmpeg's messages read as they come: a pipe left full stops it (it warns of every repeated timestamp),
+    // the last one kept to say why it ended
+    let said = Arc::new(Mutex::new(String::new()));
+    let noted = said.clone();
+    let messages = std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        for line in std::io::BufReader::new(stderr).split(b'\n').map_while(|line| line.ok()) {
+            let line = String::from_utf8_lossy(&line).trim().chars().take(300).collect::<String>();
+            if !line.is_empty() {
+                *noted.lock().unwrap() = line;
+            }
+        }
+    });
     std::thread::spawn(move || {
         let mut data = vec![0; width * height * 4];
         loop {
             if stdout.read_exact(&mut data).is_err() {
-                let mut said = String::new();
-                let _ = stderr.read_to_string(&mut said);
-                let said = said.lines().last().unwrap_or("no message").trim().to_string();
-                let _ = to.send(Msg::CameraEnded(format!("the camera stopped ({said})")));
+                let _ = messages.join();
+                let said = said.lock().unwrap();
+                let said = if said.is_empty() { "no message" } else { said.as_str() };
+                let _ = to.send(Msg::CameraEnded(generation, format!("the camera stopped ({said})")));
                 return;
             }
             let image = Image { data: data.clone(), width, height, t: 0.0 };
@@ -171,7 +188,7 @@ fn open_camera(config: &CameraConfig, to: Sender<Msg>, latest: Latest) -> Result
         }
     });
     eprintln!("camera {device} open, read at {width}×{height}");
-    Ok(Camera { child })
+    Ok(Camera { child, generation })
 }
 
 /// The JSON the timer gets: the moves and splits, times in ms from the timer's start
@@ -229,6 +246,14 @@ fn work(mut models: Models, config: CameraConfig, inbox: Receiver<Msg>, to_self:
     let mut armed: Option<Armed> = None;
     let mut ring: VecDeque<(Instant, Image)> = VecDeque::new();
     let mut heard = Instant::now();
+    // When the camera last gave a frame (or opened), and how many times it was opened
+    let mut last_frame = Instant::now();
+    let mut generation = 0u64;
+    let open = |generation: &mut u64, last_frame: &mut Instant| -> Result<Camera> {
+        *generation += 1;
+        *last_frame = Instant::now();
+        open_camera(&config, *generation, to_self.clone(), latest.clone())
+    };
     let (detector, reader) = (&mut models.detector, &mut models.reader);
 
     struct Solve<'m> {
@@ -293,6 +318,16 @@ fn work(mut models: Models, config: CameraConfig, inbox: Receiver<Msg>, to_self:
             eprintln!("a solve ran past {} s without a stop: dropped", LONGEST.as_secs());
             solve = None;
         }
+        if camera.is_some() && last_frame.elapsed() > STALLED {
+            eprintln!("the camera gave no frame for {} s: reopened", STALLED.as_secs());
+            camera = None;
+            ring.clear();
+            *latest.lock().unwrap() = None;
+            match open(&mut generation, &mut last_frame) {
+                Ok(c) => camera = Some(c),
+                Err(e) => camera_error = Some(format!("{e:#}")),
+            }
+        }
         if camera.is_some() && solve.is_none() && heard.elapsed() > IDLE {
             eprintln!("camera closed: nothing heard for {} s", IDLE.as_secs());
             camera = None;
@@ -300,11 +335,15 @@ fn work(mut models: Models, config: CameraConfig, inbox: Receiver<Msg>, to_self:
             *latest.lock().unwrap() = None;
         }
         let Some(message) = message else { continue };
-        if !matches!(message, Msg::Frame(..) | Msg::CameraEnded(_) | Msg::Status(_)) {
+        if let Msg::Frame(at, _) = &message {
+            last_frame = *at;
+        }
+        if !matches!(message, Msg::Frame(..) | Msg::CameraEnded(..) | Msg::Status(_)) {
             heard = now;
         }
         match message {
             Msg::Frame(at, mut image) => match &mut solve {
+                _ if camera.is_none() => {}
                 Some(s) if s.stop.as_ref().is_none_or(|(stop, _)| at <= *stop + POSTROLL) => {
                     image.t = at.duration_since(s.origin).as_secs_f64() * 1000.0;
                     if s.error.is_none()
@@ -320,7 +359,8 @@ fn work(mut models: Models, config: CameraConfig, inbox: Receiver<Msg>, to_self:
                     }
                 }
             },
-            Msg::CameraEnded(why) => {
+            Msg::CameraEnded(ended, _) if camera.as_ref().is_none_or(|c| c.generation != ended) => {}
+            Msg::CameraEnded(_, why) => {
                 eprintln!("{why}");
                 camera = None;
                 camera_error = Some(why);
@@ -331,7 +371,7 @@ fn work(mut models: Models, config: CameraConfig, inbox: Receiver<Msg>, to_self:
                 let answer = (|| -> Result<Value> {
                     crate::colours::scramble(&scramble)?;
                     if camera.is_none() {
-                        camera = Some(open_camera(&config, to_self.clone(), latest.clone())?);
+                        camera = Some(open(&mut generation, &mut last_frame)?);
                         camera_error = None;
                     }
                     armed = Some(Armed { scramble, hold: hold(colour("white")?, colour("green")?)? });
@@ -343,6 +383,9 @@ fn work(mut models: Models, config: CameraConfig, inbox: Receiver<Msg>, to_self:
                 let answer = match (&armed, &camera) {
                     (None, _) => Err(anyhow::anyhow!("no scramble armed: POST /arm first")),
                     (_, None) => Err(anyhow::anyhow!("the camera is not open ({})", camera_error.as_deref().unwrap_or("arm again"))),
+                    _ if last_frame.elapsed() > Duration::from_secs(1) => {
+                        Err(anyhow::anyhow!("the camera gives no frames at the moment: it is being reopened"))
+                    }
                     (Some(a), Some(_)) => {
                         // A solve under way is dropped: its stop never came
                         drop(solve.take());
